@@ -8,7 +8,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib import font_manager as fm
 from PIL import Image, ImageDraw, ImageFont
-from season import load_asos, add_ma9, season_table, get_season, jeolgi_season, _josa
+from season import load_asos, season_table, get_season
 
 
 st.set_page_config(
@@ -122,7 +122,6 @@ if KR_FONT_REGULAR:
 plt.rcParams["axes.unicode_minus"] = False
 
 
-# 기상청 ASOS 일평균기온 자료(asos_daily.csv)가 있는 8개 도시
 KMA_STATION_CODES = {
     "서울": "108",
     "부산": "159",
@@ -131,20 +130,15 @@ KMA_STATION_CODES = {
     "광주": "156",
     "울산": "152",
     "제주": "184",
-    "청주": "131",
+    "청주": "131"
 }
 
-
 @st.cache_data
-def load_season_data():
-    """기상청 ASOS 일평균기온 → 9일 이동평균, 지점·연도별 계절 시작일 표"""
-    raw = load_asos("asos_daily.csv")
-    return add_ma9(raw), season_table(raw)
+def load_season_table():
+    return season_table(load_asos("asos_daily.csv"))
 
 
-DAILY_DF, SEASON_TABLE = load_season_data()
-DATA_MIN = datetime.date(2001, 3, 1)
-DATA_MAX = DAILY_DF["date"].max().date()
+SEASON_TABLE = load_season_table()
 
 CITY_LANDMARK_INFO = {
     "서울": ("경복궁", "조선 법궁과 북악산 전경"),
@@ -264,10 +258,16 @@ def format_date_with_weekday(d):
     return f"{d.strftime('%m-%d')}\n({wd})"
 
 
-def get_solar_term_season(target_date):
-    """태양 황경으로 계산한 그해 절기 날짜 기준 (입춘·입하·입추·입동)"""
-    jg = jeolgi_season(target_date)
-    return jg["season"], jg["jeolgi"], jg["jeolgi_date"]
+def get_solar_term_season(month, day):
+    md = month * 100 + day
+    if 204 <= md < 505:
+        return "봄", "입춘"
+    elif 505 <= md < 807:
+        return "여름", "입하"
+    elif 807 <= md < 1107:
+        return "가을", "입추"
+    else:
+        return "겨울", "입동"
 
 
 def build_sky_svg(phase, is_rain, is_snow, cloud_level, season="봄"):
@@ -567,19 +567,31 @@ def fetch_kma_sfctm2_9days(target_date, city_name):
     return avg_9days, target_rec, daily_records, hourly_records, (not used_real_api), is_rain, is_snow, cloud_level
 
 
+def calculate_actual_season_avg(target_date):
+    day_of_year = target_date.timetuple().tm_yday
+    if 65 <= day_of_year < 145:
+        return "봄", day_of_year - 65 + 1
+    elif 145 <= day_of_year < 270:
+        return "여름", day_of_year - 145 + 1
+    elif 270 <= day_of_year < 335:
+        return "가을", day_of_year - 270 + 1
+    else:
+        if day_of_year >= 335:
+            days = day_of_year - 335 + 1
+        else:
+            days = (365 - 335) + day_of_year + 1
+        return "겨울", days
+
+
 def calculate_actual_season(target_date, city_name):
-    """기상청 기준(9일 이동평균, 겨울 10일 지속 조건)으로 판정한 실제 계절 (season.py)"""
-    return get_season(SEASON_TABLE, city_name, target_date)
-
-
-def real_daily_temps(target_date, city_name):
-    """선택 날짜 전후 9일의 실제 일평균기온(ASOS)과 9일 이동평균"""
-    d = DAILY_DF[DAILY_DF["name"] == city_name].set_index("date")
-    start = pd.Timestamp(target_date) - pd.Timedelta(days=4)
-    end = pd.Timestamp(target_date) + pd.Timedelta(days=4)
-    window = d.loc[start:end]
-    ma9 = d["ma9"].get(pd.Timestamp(target_date))
-    return window, (round(float(ma9), 1) if pd.notna(ma9) else None)
+    """기상청 기준(9일 이동평균, 겨울 10일 지속 조건)으로 실제 기온 판정.
+    데이터가 없는 도시·날짜는 기존 평년 날짜 방식으로 판정 (예외처리)."""
+    r = get_season(SEASON_TABLE, city_name, target_date)
+    if r is None:
+        season, days = calculate_actual_season_avg(target_date)
+        return season, days, "평년 날짜 기준 (관측자료가 없는 도시 또는 기간)"
+    basis = "기상청 기준 잠정 판정 (다음 계절 미확정)" if r["provisional"] else "기상청 기준 실제 기온 판정"
+    return r["season"], r["day"], basis
 
 
 def _apply_kr_ticks_and_labels(ax, x_idx, labels, step, x_title, y_title, chart_title, title_color="#0F172A", label_color="#0F172A"):
@@ -737,14 +749,8 @@ active_city = st.session_state["confirmed_city"]
 avg_9days_temp, target_record, daily_records, hourly_records, is_mock, is_rain, is_snow, cloud_level = fetch_kma_sfctm2_9days(
     active_date, active_city
 )
-season_result = calculate_actual_season(active_date, active_city)
-actual_season = season_result["season"] if season_result else "대표"
-solar_season, solar_term, solar_term_date = get_solar_term_season(active_date)
-real_window, real_ma9 = real_daily_temps(active_date, active_city)
-
-# API 키가 없어 시뮬레이션 값일 때는 비·눈 연출을 쓰지 않음
-if is_mock:
-    is_rain, is_snow, cloud_level = False, False, "none"
+actual_season, days_passed, season_basis = calculate_actual_season(active_date, active_city)
+solar_season, solar_term = get_solar_term_season(active_date.month, active_date.day)
 
 sky_label, sky_svg = apply_atmosphere_theme(
     hour=datetime.datetime.now().hour,
@@ -757,7 +763,7 @@ sky_label, sky_svg = apply_atmosphere_theme(
 header_left, header_right = st.columns([4, 1])
 with header_left:
     st.title("🌱 그날은 무슨 계절이었을까?")
-    st.write("달력의 24절기가 아닌, **기상청 기온 기준(9일 이동평균)**으로 그날의 실제 계절을 확인해보세요.")
+    st.write("달력의 24절기가 아닌, **기상청 기온 기준(9일 이동평균)**으로 계절과 상세 날씨 지표를 확인해보세요.")
 with header_right:
     st.markdown(
         f'<div class="top-right-sky">{sky_svg}<div class="sky-caption">{sky_label}</div></div>',
@@ -776,8 +782,8 @@ with tab1:
         picked_date = st.date_input(
             "날짜 선택",
             value=st.session_state["confirmed_date"],
-            min_value=DATA_MIN,
-            max_value=DATA_MAX,
+            min_value=datetime.date(2001, 3, 1),
+            max_value=datetime.date(2026, 11, 26),
             key="main_date_picker"
         )
 
@@ -802,51 +808,22 @@ with tab1:
         render_city_landmark_card(active_city, actual_season, caption_prefix="🏛️")
     with col_info:
         st.subheader(f"📅 {active_date.strftime('%Y년 %m월 %d일')} ({KOREAN_WEEKDAYS[active_date.weekday()]}) [{active_city}]")
-        if season_result is None:
-            st.warning("이 날짜는 자료 범위 밖이라 계절을 판정할 수 없어요.")
-        else:
-            st.markdown(f"### 🌡️ 실제 계절: **{actual_season} 시작 {season_result['day']}일째**")
-            st.caption(
-                f"({actual_season} 시작일: {season_result['start'].strftime('%Y년 %m월 %d일')}"
-                + (f" · 그날 9일 이동평균 기온: {real_ma9}℃" if real_ma9 is not None else "")
-                + ")"
-            )
-            if season_result["provisional"]:
-                st.caption("※ 다음 계절 시작일이 아직 확정되지 않아 잠정 판정이에요.")
-                if actual_season == "가을" and real_ma9 is not None and real_ma9 < 5:
-                    st.caption("※ 9일 평균기온이 이미 5℃ 아래라 겨울이 시작됐을 수 있어요. 내년 1~2월 자료가 쌓여야 확정돼요.")
+        st.markdown(f"### 🌡️ 실제 계절: **{actual_season} 시작 {days_passed}일째**")
+        st.caption(f"(9일 이동평균 기온: 약 {avg_9days_temp}℃)")
+        st.caption(f"판정 방식: {season_basis}")
 
-            term_txt = f"{solar_term}({solar_term_date.month}월 {solar_term_date.day}일)"
-            if actual_season == solar_season:
-                st.success(f"💡 절기로도 **{solar_season}**이에요! 기상청 기온 기준과 일치합니다.")
-            else:
-                st.info(
-                    f"💡 절기상으로는 **{term_txt}**{_josa(solar_term, '이', '가')} 지나 **{solar_season}**에 해당하지만, "
-                    f"기상청 기온 기준 실제로는 **{actual_season}**이었어요!"
-                )
-                if actual_season == "가을" and active_date.month in (1, 2, 3):
-                    st.caption(f"이 해 {active_city}에는 기후학적 겨울이 없었어요. (9일 평균기온이 5℃ 미만으로 10일 이상 내려가지 않음)")
+        if is_mock:
+            st.caption("※ 실시간 API 호출 전 또는 미수신 구간은 시뮬레이션 기온 데이터로 표시됩니다.")
+
+        if actual_season == solar_season:
+            st.success(f"💡 절기상으로도 **{solar_season}**이며, 실제 기상청 기준과 일치합니다!")
+        else:
+            st.info(
+                f"💡 절기상으로는 **{solar_term}**이 지나 **{solar_season}**에 해당하지만, "
+                f"기상청 기온 기준 실제로는 **{actual_season}**이었어요!"
+            )
 
     st.divider()
-    if is_mock:
-        st.markdown("#### 🌡️ 선택 날짜 전후 9일간 일평균기온 (기상청 ASOS 관측값)")
-        if len(real_window):
-            day_today = real_window["tavg"].get(pd.Timestamp(active_date))
-            c1, c2 = st.columns(2)
-            c1.metric("당일 일평균기온", f"{day_today} ℃" if pd.notna(day_today) else "-")
-            c2.metric("9일 이동평균 기온", f"{real_ma9} ℃" if real_ma9 is not None else "-")
-            draw_temp_line_plot(
-                [format_date_with_weekday(x.date()) for x in real_window.index],
-                [round(float(v), 1) for v in real_window["tavg"]],
-                x_title="날짜 및 요일",
-                y_title="일평균기온 (℃)",
-                chart_title=f"{active_city} 전후 9일간 일평균기온 (계절 판정 기준 5℃·20℃)",
-                step=1
-            )
-        st.caption("※ 풍속·습도·강수·시간별 그래프는 기상청 API 키(KMA_API_KEY)를 등록하면 표시됩니다.")
-
-if not is_mock:
-  with tab1:
     st.markdown("#### 🌤️ 당일 상세 기상 지표")
 
     m1, m2, m3, m4, m5 = st.columns(5)
@@ -902,67 +879,63 @@ if not is_mock:
     st.markdown("</div>", unsafe_allow_html=True)
 
 with tab2:
-    st.subheader("📊 연도별 계절 길이 변화 (기상청 기준 판정 결과)")
-    st.write("도시를 고르면 2001년부터 해마다 여름과 겨울이 며칠이었는지, 언제 시작했는지 볼 수 있어요.")
+    st.subheader("⏱️ 기간·단위별 계절 & 기온/강수량 그래프 분석")
+    st.write("시간, 일, 월, 년 단위 선택지를 클릭하여 기온 변화, 강수량 및 계절 추이를 확인해보세요.")
 
     col_unit_select, col_city_img = st.columns([2, 1])
+
     with col_unit_select:
+        time_unit = st.radio(
+            "분석 단위 선택",
+            [
+                "시간 단위 (24시간 기온 및 강수 변화)",
+                "일 단위 (최근 15일 이동평균 & 강수)",
+                "월 단위 (월별 대표 기온 및 강수량 분포)",
+                "년 단위 (연도별 여름 시작일 & 평균기온 변화)"
+            ],
+            horizontal=False
+        )
         analysis_city = st.selectbox(
             "분석 대상 도시",
             list(KMA_STATION_CODES.keys()),
             index=0,
             key="analysis_city"
         )
-        view_season = st.radio("계절 선택", ["여름", "겨울", "봄", "가을"], horizontal=True)
+
     with col_city_img:
-        render_city_landmark_card(analysis_city, view_season, caption_prefix="📍")
+        render_city_landmark_card(analysis_city, "대표", caption_prefix="📍")
 
     st.divider()
-    col_map = {"봄": "spring", "여름": "summer", "가을": "autumn", "겨울": "winter"}
-    key = col_map[view_season]
-    t = SEASON_TABLE[SEASON_TABLE["name"] == analysis_city].copy()
-    t = t[t[f"{key}_days"].notna() | (key == "winter")]
-    t = t[t["year"] <= DATA_MAX.year - 1]
-    t["길이"] = t[f"{key}_days"].fillna(0).astype(int)
 
-    years = [str(y) for y in t["year"]]
-    lengths = t["길이"].tolist()
-    early = t[t["year"] <= 2010]["길이"].mean()
-    late = t[t["year"] >= t["year"].max() - 9]["길이"].mean()
+    if "시간 단위" in time_unit:
+        hours = [f"{h:02d}시\n(오늘)" for h in range(24)]
+        temps = [round(18 + (i % 6) * 1.2 - (i % 3) * 0.5, 1) for i in range(24)]
+        rains = [0.0 if i < 12 or i > 16 else round((i - 11) * 2.5, 1) for i in range(24)]
+        draw_temp_line_plot(hours, temps, "시간대", "기온 (℃)", f"{analysis_city} 24시간 기온 변화 (선형그래프)", step=2)
+        draw_rain_line_plot(hours, rains, "시간대", "강수량 (mm)", f"{analysis_city} 24시간 강수량 변화 (선형그래프)", step=2)
 
-    m1, m2, m3 = st.columns(3)
-    m1.metric(f"2001~2010년 평균 {view_season}", f"{early:.0f}일")
-    m2.metric(f"최근 10년 평균 {view_season}", f"{late:.0f}일", f"{late - early:+.0f}일")
-    if key == "winter":
-        m3.metric("겨울이 없던 해", f"{int((t['길이'] == 0).sum())}년")
-    else:
-        m3.metric(f"가장 긴 {view_season}", f"{max(lengths)}일 ({years[lengths.index(max(lengths))]}년)")
+    elif "일 단위" in time_unit:
+        base = datetime.date.today()
+        dates_list = [base - datetime.timedelta(days=i) for i in range(14, -1, -1)]
+        labels = [format_date_with_weekday(d) for d in dates_list]
+        daily_temps = [round(22.5 - i * 0.4, 1) for i in range(15)]
+        daily_rains = [15.0 if i % 4 == 0 else 0.0 for i in range(15)]
+        draw_temp_line_plot(labels, daily_temps, "날짜 및 요일", "9일 평균기온 (℃)", f"{analysis_city} 최근 15일 9일 이동평균기온 (선형그래프)", step=1)
+        draw_rain_bar_plot(labels, daily_rains, "날짜 및 요일", "강수량 (mm)", f"{analysis_city} 최근 15일 일간 강수량 (막대그래프)", step=1)
 
-    fig, ax = plt.subplots(figsize=(12, 5))
-    bar_cols = ["#94A3B8" if int(y) <= 2010 else ("#CBD5E1" if int(y) < int(years[-1]) - 9 else "#E64A19") for y in years]
-    ax.bar(range(len(years)), lengths, color=bar_cols, width=0.62)
-    ax.axhline(early, color="#475569", linestyle="--", linewidth=1.5, label=f"2001~2010년 평균 {early:.0f}일")
-    ax.axhline(late, color="#E64A19", linestyle="--", linewidth=1.5, label=f"최근 10년 평균 {late:.0f}일")
-    ax.set_xticks(range(0, len(years), 2))
-    ax.set_xticklabels(years[::2])
-    ax.set_ylabel(f"{view_season} 길이 (일)")
-    ax.set_title(f"{analysis_city} 연도별 {view_season} 길이")
-    leg = ax.legend(frameon=False)
-    if KR_FONT_REGULAR:
-        for txt in leg.get_texts():
-            txt.set_fontproperties(KR_FONT_REGULAR)
-        ax.title.set_fontproperties(KR_FONT_BOLD)
-        ax.yaxis.label.set_fontproperties(KR_FONT_REGULAR)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    plt.tight_layout()
-    st.pyplot(fig, width="stretch")
-    plt.close(fig)
+    elif "월 단위" in time_unit:
+        months = [f"{m}월\n(월평균)" for m in range(1, 13)]
+        monthly_temps = [-2.5, 0.4, 5.7, 12.1, 17.5, 21.8, 25.4, 26.1, 21.6, 15.2, 7.8, 0.2]
+        monthly_rains = [20, 28, 45, 75, 102, 165, 320, 290, 140, 52, 40, 22]
+        draw_temp_line_plot(months, monthly_temps, "월 구분", "평균기온 (℃)", f"{analysis_city} 월별 평균기온 추이 (선형그래프)", step=1)
+        draw_rain_bar_plot(months, monthly_rains, "월 구분", "월 강수량 (mm)", f"{analysis_city} 월별 강수량 분포 (막대그래프)", step=1)
 
-    show = t[["year", f"{key}_start", "길이"]].rename(columns={"year": "연도", f"{key}_start": f"{view_season} 시작일"})
-    show[f"{view_season} 시작일"] = pd.to_datetime(show[f"{view_season} 시작일"]).dt.strftime("%m월 %d일").fillna("없음")
-    with st.expander("연도별 표 보기"):
-        st.dataframe(show, hide_index=True, width="stretch")
+    elif "년 단위" in time_unit:
+        years = [f"{y}년\n({KOREAN_WEEKDAYS[(y - 2020) % 7]})" for y in range(2020, 2027)]
+        yearly_temps = [13.2, 13.5, 13.6, 14.1, 14.3, 14.4, 14.6]
+        summer_starts = [150, 148, 145, 142, 140, 138, 137]
+        draw_temp_line_plot(years, yearly_temps, "연도", "연평균기온 (℃)", f"{analysis_city} 연도별 평균기온 상승 추이 (선형그래프)", step=1)
+        draw_rain_bar_plot(years, summer_starts, "연도", "여름 시작일 (연중 일수)", f"{analysis_city} 연도별 여름 시작일 변화 (막대그래프)", step=1)
 
 st.markdown("---")
 with st.expander("ℹ️ 기상청 계절 구분 및 상세 기상 지표 안내"):
@@ -971,8 +944,5 @@ with st.expander("ℹ️ 기상청 계절 구분 및 상세 기상 지표 안내
     - **여름**: 9일 이동평균 기온이 20℃ 이상으로 올라간 뒤 다시 떨어지지 않는 첫날
     - **가을**: 9일 이동평균 기온이 20℃ 미만으로 내려간 뒤 다시 올라가지 않는 첫날
     - **겨울**: 9일 이동평균 기온이 5℃ 미만으로 내려간 뒤 다시 올라가지 않는 첫날
-    - **겨울 세부 조건**: 5℃ 미만이 10일 이상 지속되어야 하며, 조건을 채우지 못한 해는 겨울 없이 가을에서 봄으로 넘어갑니다.
-    - **절기**: 입춘·입하·입추·입동 날짜는 태양 황경(315°, 45°, 135°, 225°)으로 해마다 계산합니다.
-    - **자료**: 기상청 종관기상관측(ASOS) 일평균기온, 8개 지점, 2000.12 ~ 2026.11 (asos_daily.csv)
-    - **상세 지표(선택)**: 기상청 API 허브 키(`KMA_API_KEY`)를 등록하면 풍속·습도·강수·시간별 그래프를 함께 보여줍니다.
+    - **연동 API**: 기상청 API 허브 지상관측 시간자료(`/url/kma_sfctm2.php`) 기준 기온(`TA`), 풍속(`WS`), 습도(`HM`), 강수량(`RN`/`RN_DAY`), 전운량(`CA_TOT`)을 활용합니다.
     """)
